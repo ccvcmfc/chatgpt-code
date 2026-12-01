@@ -1,159 +1,153 @@
-// candy.cpp
-// Qt 5.9 / C++11. Integration-only AverageColorIndex scanline renderer.
-// No QTransform, main(), synthetic density or synthetic color table.
-// Physical Y increases upward; image Y increases downward.
-// The current viewport region is expressed in PHYSICAL coordinates.
-// Assumes densityAt(x,y) addresses matrix rows starting at physical originY.
-// Palette index is area-weighted (not raw density).
-#include <QImage>
-#include <QElapsedTimer>
-#include <QDebug>
-#include <QRgb>
+// Qt 5.9 / C++11. Standalone subpixel test dialog.
+// Integration: connect(button, &QPushButton::clicked, this,
+//     [this]() { showSubpixelTest(this); });
+// Copy this file into your viewer project; declare showSubpixelTest(QWidget*).
+#include <QtWidgets>
+#include <QPainter>
+#include <QPolygonF>
 #include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <limits>
 
-struct DensityRegion {
-    double xmin, ymin, xmax, ymax;
+namespace {
+const int N = 16, D = 40;
+struct Result {
+    QImage off, aa, binary, exact;
+    int missingOff=0, missingAA=0, missingBinary=0;
+    int extraAA=0;
+    double area=0, measured=0;
 };
-struct AverageScanlineInput {
-    size_t nx, ny;          // matrix dimensions (NOT image dimensions)
-    double originX, originY;
-    double stepX, stepY;
-    DensityRegion region;   // current viewport in physical coordinates
-    int imageWidth, imageHeight; // QImage requires int
-};
-
-// Half-open intersection of [lo, hi) with the matrix index domain [0, count).
-// No conversion to an integer until the value has been clipped to [0,count].
-// Returns begin/end in [0,count], where end is EXCLUSIVE.
-static bool clippedCellRange(double lo, double hi, size_t count,
-                             size_t &begin, size_t &end)
-{
-    begin = end = 0;
-    if (count == 0 || !std::isfinite(lo) || !std::isfinite(hi) ||
-        !(hi > lo)) return false;
-
-    const double n = static_cast<double>(count);
-    if (hi <= 0.0 || lo >= n) return false;
-
-    // Compute in double; clamp BEFORE integer conversion.
-    const double a = std::max(0.0, std::min(n, std::floor(lo)));
-    const double b = std::max(0.0, std::min(n, std::ceil(hi)));
-    // Avoid double->size_t conversion at count when count is too large
-    // to be exactly representable by double.
-    if (count > (size_t(1) << 53)) return false;
-    begin = static_cast<size_t>(a);
-    end = static_cast<size_t>(b);
-    return begin < end;
+Result render(int w,int h,int dx,int dy) {
+    const int x0=80+dx,y0=80+dy;
+    Result r;
+    QImage *images[]={&r.off,&r.aa,&r.binary,&r.exact};
+    for(auto im:images) {
+        *im=QImage(N,N,QImage::Format_RGB32);
+        im->fill(Qt::black);
+    }
+    for(int mode=0;mode<2;++mode) {
+        QPainter p(images[mode]);
+        p.setRenderHint(QPainter::Antialiasing,mode!=0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(Qt::white);
+        p.scale(1.0/D,1.0/D);
+        QPolygonF poly;
+        poly << QPointF(x0,y0) << QPointF(x0+w,y0)
+             << QPointF(x0+w,y0+h) << QPointF(x0,y0+h);
+        p.drawPolygon(poly);
+    }
+    for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+        int ox=std::max(0,std::min(x0+w,(x+1)*D)-std::max(x0,x*D));
+        int oy=std::max(0,std::min(y0+h,(y+1)*D)-std::max(y0,y*D));
+        int a=ox*oy;
+        int e=qRound(255.0*a/(D*D));
+        int v=qRed(r.aa.pixel(x,y));
+        int b=v>0?255:0;
+        r.exact.setPixel(x,y,qRgb(e,e,e));
+        r.binary.setPixel(x,y,qRgb(b,b,b));
+        r.area+=double(a)/(D*D);
+        r.measured+=v/255.0;
+        if(a>0) {
+            r.missingOff+=qRed(r.off.pixel(x,y))==0;
+            r.missingAA+=v==0;
+            r.missingBinary+=b==0;
+        } else r.extraAA+=v>0;
+    }
+    return r;
 }
-
-// densityAt(size_t x, size_t y) -> double
-// densityToIndex(double density) -> int in [0,colorCount), or -1
-// colorAt(int index) -> QRgb
-// Note: caller MUST guarantee densityAt is valid for [0,nx)*[0,ny).
-// For flat arrays, validate actual allocated length against nx*ny.
-template <typename DensityAt, typename DensityToIndex, typename ColorAt>
-bool renderAverageScanLine(const AverageScanlineInput &in,
-                           int colorCount,
-                           DensityAt densityAt,
-                           DensityToIndex densityToIndex,
-                           ColorAt colorAt,
-                           QImage &output)
-{
-    if (in.nx == 0 || in.ny == 0 ||
-        in.imageWidth <= 0 || in.imageHeight <= 0 || colorCount <= 0 ||
-        !std::isfinite(in.originX) || !std::isfinite(in.originY) ||
-        !std::isfinite(in.stepX) || !std::isfinite(in.stepY) ||
-        !(in.stepX > 0.0) || !(in.stepY > 0.0) ||
-        !std::isfinite(in.region.xmin) || !std::isfinite(in.region.xmax) ||
-        !std::isfinite(in.region.ymin) || !std::isfinite(in.region.ymax) ||
-        !(in.region.xmax > in.region.xmin) ||
-        !(in.region.ymax > in.region.ymin))
-        return false;
-
-    // Prevent multiplication overflow in flat matrix indexing.
-    if (in.nx > std::numeric_limits<size_t>::max() / in.ny)
-        return false;
-    // Index range conversion uses double; exact integer representation required.
-    const size_t maxExactDoubleInteger = size_t(1) << 53;
-    if (in.nx > maxExactDoubleInteger || in.ny > maxExactDoubleInteger)
-        return false;
-
-    const double pixelW =
-        (in.region.xmax - in.region.xmin) / in.imageWidth;
-    const double pixelH =
-        (in.region.ymax - in.region.ymin) / in.imageHeight;
-    if (!std::isfinite(pixelW) || !std::isfinite(pixelH) ||
-        !(pixelW > 0.0) || !(pixelH > 0.0)) return false;
-
-    QImage image(in.imageWidth, in.imageHeight, QImage::Format_ARGB32);
-    if (image.isNull()) return false;
-    image.fill(Qt::transparent);
-
-    QElapsedTimer progress, total;
-    progress.start();
-    total.start();
-
-    for (int py = 0; py < in.imageHeight; ++py) {
-        QRgb *dst = reinterpret_cast<QRgb *>(image.scanLine(py));
-        if (!dst) return false;
-
-        const double physY0 = in.region.ymax - (double(py) + 1.0) * pixelH;
-        const double physY1 = in.region.ymax - double(py) * pixelH;
-        const double my0 = (physY0 - in.originY) / in.stepY;
-        const double my1 = (physY1 - in.originY) / in.stepY;
-        size_t yBegin = 0, yEnd = 0;
-        if (!clippedCellRange(my0, my1, in.ny, yBegin, yEnd))
-            continue;
-
-        for (int px = 0; px < in.imageWidth; ++px) {
-            const double physX0 = in.region.xmin + double(px) * pixelW;
-            const double physX1 = in.region.xmin + (double(px) + 1.0) * pixelW;
-            const double mx0 = (physX0 - in.originX) / in.stepX;
-            const double mx1 = (physX1 - in.originX) / in.stepX;
-            size_t xBegin = 0, xEnd = 0;
-            if (!clippedCellRange(mx0, mx1, in.nx, xBegin, xEnd))
-                continue;
-
-            double weighted = 0.0;
-            double totalWeight = 0.0;
-            for (size_t iy = yBegin; iy < yEnd; ++iy) {
-                const double overlapY = std::max(0.0,
-                    std::min(my1, double(iy) + 1.0) -
-                    std::max(my0, double(iy)));
-                if (!(overlapY > 0.0)) continue;
-
-                for (size_t ix = xBegin; ix < xEnd; ++ix) {
-                    const double overlapX = std::max(0.0,
-                        std::min(mx1, double(ix) + 1.0) -
-                        std::max(mx0, double(ix)));
-                    const double area = overlapX * overlapY;
-                    if (!(area > 0.0)) continue;
-
-                    const double density = densityAt(ix, iy);
-                    if (!std::isfinite(density)) continue;
-                    const int index = densityToIndex(density);
-                    if (index < 0 || index >= colorCount) continue;
-                    weighted += double(index) * area;
-                    totalWeight += area;
-                }
-            }
-            if (!(totalWeight > 0.0)) continue;
-            const double average = weighted / totalWeight;
-            if (!std::isfinite(average)) continue;
-            const int index = std::max(0, std::min(colorCount - 1,
-                int(std::floor(average + 0.5))));
-            dst[px] = colorAt(index);
-        }
-        if (progress.elapsed() >= 1000) {
-            qDebug() << "AverageScanLine" << (100.0 * (py + 1) / in.imageHeight)
-                     << "% elapsed(ms):" << total.elapsed();
-            progress.restart();
+bool lost(const QImage &im) {
+    for(int y=0;y<im.height();++y)
+        for(int x=0;x<im.width();++x)
+            if(qRed(im.pixel(x,y))>0) return false;
+    return true;
+}
+class PixelView : public QWidget {
+    QImage im;
+public:
+    PixelView(QWidget *p=nullptr):QWidget(p) {
+        setMinimumSize(180,180);
+        setMouseTracking(true);
+    }
+    void setImage(const QImage &v) {im=v;update();}
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.fillRect(rect(),Qt::black);
+        if(im.isNull()) return;
+        const int s=qMin(width(),height())/N;
+        if(s<=0)return;
+        p.drawImage(QRect(0,0,s*N,s*N),im);
+        p.setPen(QColor(90,90,90));
+        for(int i=0;i<=N;++i) {
+            p.drawLine(i*s,0,i*s,N*s);
+            p.drawLine(0,i*s,N*s,i*s);
         }
     }
-    output = image;
-    qDebug() << "AverageScanLine total(ms):" << total.elapsed();
-    return true;
+    void mouseMoveEvent(QMouseEvent *e) override {
+        int s=qMin(width(),height())/N;
+        if(s<=0||im.isNull())return;
+        int x=e->pos().x()/s,y=e->pos().y()/s;
+        if(im.rect().contains(x,y))
+            QToolTip::showText(e->globalPos(),
+                QString("Pixel (%1,%2) Gray=%3").arg(x).arg(y).arg(qRed(im.pixel(x,y))),this);
+    }
+};
+}
+void showSubpixelTest(QWidget *parent) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Subpixel Test - 0.05 nm DBU / 2 nm pixel");
+    QVBoxLayout *layout=new QVBoxLayout(&dlg);
+    QFormLayout *form=new QFormLayout;
+    layout->addLayout(form);
+    QSpinBox *w=new QSpinBox, *h=new QSpinBox,
+             *dx=new QSpinBox,*dy=new QSpinBox;
+    w->setRange(1,400);h->setRange(1,400);
+    w->setValue(5);h->setValue(400);
+    dx->setRange(0,39);dy->setRange(0,39);
+    form->addRow("Width (DBU)",w);form->addRow("Height (DBU)",h);
+    form->addRow("X phase (DBU)",dx);form->addRow("Y phase (DBU)",dy);
+    QHBoxLayout *panels=new QHBoxLayout;
+    layout->addLayout(panels);
+    PixelView *views[4];
+    const char *names[]={"AA OFF","AA ON","AA > 0","Exact coverage"};
+    for(int i=0;i<4;++i) {
+        QVBoxLayout *col=new QVBoxLayout;
+        panels->addLayout(col);
+        col->addWidget(new QLabel(names[i]));
+        views[i]=new PixelView;
+        col->addWidget(views[i]);
+    }
+    QLabel *status=new QLabel;
+    layout->addWidget(status);
+    QPushButton *run=new QPushButton("Run single"),
+                *sweep=new QPushButton("Sweep 1600 phases");
+    QHBoxLayout *buttons=new QHBoxLayout;
+    layout->addLayout(buttons);
+    buttons->addWidget(run);buttons->addWidget(sweep);
+    QPlainTextEdit *log=new QPlainTextEdit;
+    log->setReadOnly(true);layout->addWidget(log);
+    auto single=[&]() {
+        Result r=render(w->value(),h->value(),dx->value(),dy->value());
+        views[0]->setImage(r.off);views[1]->setImage(r.aa);
+        views[2]->setImage(r.binary);views[3]->setImage(r.exact);
+        status->setText(QString("Missing occupied pixels OFF/ON/Binary: %1/%2/%3 | Area exact/AA: %4/%5 px^2")
+          .arg(r.missingOff).arg(r.missingAA).arg(r.missingBinary).arg(r.area).arg(r.measured));
+    };
+    QObject::connect(run,&QPushButton::clicked,&dlg,single);
+    QObject::connect(sweep,&QPushButton::clicked,&dlg,[&]() {
+        int lo=0,la=0,lb=0,po=0,pa=0,pb=0,extra=0;
+        double maxAreaError=0;
+        log->clear();
+        for(int y=0;y<D;++y) for(int x=0;x<D;++x) {
+            Result r=render(w->value(),h->value(),x,y);
+            lo+=lost(r.off);la+=lost(r.aa);lb+=lost(r.binary);
+            po+=r.missingOff;pa+=r.missingAA;pb+=r.missingBinary;
+            extra+=r.extraAA;
+            maxAreaError=qMax(maxAreaError,qAbs(r.area-r.measured));
+            if(lost(r.aa)) log->appendPlainText(QString("AA lost: %1,%2").arg(x).arg(y));
+        }
+        log->appendPlainText(QString("1600 phases\nWhole shape lost OFF/ON/Binary: %1/%2/%3\nMissing occupied pixels (total) OFF/ON/Binary: %4/%5/%6\nAA extra pixels: %7\nMax AA area error: %8 px^2")
+            .arg(lo).arg(la).arg(lb).arg(po).arg(pa).arg(pb).arg(extra).arg(maxAreaError));
+    });
+    single();
+    dlg.resize(850,560);
+    dlg.exec();
 }
