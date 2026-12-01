@@ -58,6 +58,7 @@ class NpzCompareViewer : public QDialog {
     QTableWidget* table_;
     QLabel* status_;
     QLabel* summary_;
+    QLabel* pitchStatus_;
     bool syncing_=false;
     int channel_=-1;
     size_t diffIndex_=0;
@@ -73,6 +74,38 @@ class NpzCompareViewer : public QDialog {
             m.channels<=lim/(m.width*m.height) &&
             m.pixels.size()==m.channels*m.width*m.height &&
             m.width*m.height<=size_t(INT_MAX)/4;
+    }
+    double pixelPitch() const {
+        bool okSize=false, okNum=false;
+        const double size=coords_[2]->text().toDouble(&okSize);
+        const int num=coords_[3]->text().toInt(&okNum);
+        return okSize && okNum && std::isfinite(size) && size>0 && num>0
+            ? size/double(num) : 0.0;
+    }
+    void updatePitch() {
+        const double pitch=pixelPitch();
+        QString msg=pitch>0 ? tr("um_per_pixel: %1 | %2 nm/pixel")
+            .arg(pitch,0,'f',9).arg(pitch*1000,0,'f',6)
+            : tr("um_per_pixel: - (enter Size and NumPixel)");
+        if(a_) {
+            msg+=tr(" | Image: %1 x %2").arg(qulonglong(a_->width)).arg(qulonglong(a_->height));
+            const int n=coords_[3]->text().toInt();
+            if(n>0 && (size_t(n)!=a_->width || size_t(n)!=a_->height))
+                msg+=tr(" | Warning: NumPixel differs from image dimensions");
+        }
+        pitchStatus_->setText(msg);
+    }
+    QString coordinateText(size_t x,size_t y) const {
+        bool ox=false,oy=false;
+        const double sx=coords_[0]->text().toDouble(&ox);
+        const double sy=coords_[1]->text().toDouble(&oy);
+        const double size=coords_[2]->text().toDouble();
+        const double pitch=pixelPitch();
+        if(!ox || !oy || !std::isfinite(sx) || !std::isfinite(sy) || pitch<=0 || !a_)
+            return QString();
+        return tr(" | um: (%1, %2)")
+            .arg(sx-size/2.0+double(x)*pitch,0,'f',9)
+            .arg(sy-size/2.0+double(a_->height-1-y)*pitch,0,'f',9);
     }
     void browse(int i) {
         QString p=QFileDialog::getOpenFileName(this,tr("Open NPZ"),paths_[i]->text(),tr("NPZ files (*.npz);;All files (*)"));
@@ -115,6 +148,7 @@ class NpzCompareViewer : public QDialog {
                 t.bounds=QRect(QPoint(xmin,ymin),QPoint(xmax,ymax));
             }
             a_=std::move(a); b_=std::move(b); stats_.swap(results);
+            updatePitch();
             QSignalBlocker blocker(table_);
             table_->setRowCount(int(a_->channels));
             for(int c=0;c<table_->rowCount();++c) {
@@ -203,6 +237,8 @@ class NpzCompareViewer : public QDialog {
         for(int k=0;k<3;++k) {
             views_[k]->marker=QPoint(-1,-1);
             scenes_[k]->clear(); scenes_[k]->addPixmap(pix[k]);
+            QPen borderPen(QColor(0,160,100)); borderPen.setCosmetic(true); borderPen.setWidth(1);
+            scenes_[k]->addRect(QRectF(0,0,w,h),borderPen,Qt::NoBrush);
             scenes_[k]->setSceneRect(0,0,w,h);
         }
         syncing_=false; fit(false);
@@ -244,19 +280,7 @@ protected:
                     size_t i=(size_t(channel_)*a_->height+y)*a_->width+x;
                     int v=a_->pixels[i],u=b_->pixels[i];
                     QString msg=tr("X: %1 Y: %2 | A: %3 B: %4 | A-B: %5").arg(qulonglong(x)).arg(qulonglong(y)).arg(v).arg(u).arg(v-u);
-                    bool ok[4];
-                    double sx=coords_[0]->text().toDouble(&ok[0]);
-                    double sy=coords_[1]->text().toDouble(&ok[1]);
-                    double size=coords_[2]->text().toDouble(&ok[2]);
-                    double pitch=coords_[3]->text().toDouble(&ok[3]);
-                    if(ok[0]&&ok[1]&&ok[2]&&ok[3]&&std::isfinite(sx)&&std::isfinite(sy)&&std::isfinite(size)&&std::isfinite(pitch)&&size>0&&pitch>0) {
-                        double ux=sx-size/2.0+double(x)*pitch;
-                        double uy=sy-size/2.0+double(a_->height-1-y)*pitch;
-                        msg+=tr(" | um: (%1, %2)").arg(ux,0,'f',9).arg(uy,0,'f',9);
-                        if(std::abs(size-double(a_->width)*pitch)>pitch*1e-6 ||
-                           std::abs(size-double(a_->height)*pitch)>pitch*1e-6)
-                            msg+=tr(" | Size differs from image extent");
-                    }
+                    msg+=coordinateText(x,y);
                     status_->setText(msg);
                     QToolTip::showText(static_cast<QMouseEvent*>(e)->globalPos(),msg,views_[k]->viewport());
                 } else {
@@ -279,7 +303,7 @@ public:
             layout->addLayout(row);
         }
         auto* coordinates=new QHBoxLayout;
-        const char* names[]={"Center X (um)","Center Y (um)","Size (um)","um_per_pixel"};
+        const char* names[]={"Center X (um)","Center Y (um)","Size (um)","NumPixel"};
         for(int i=0;i<4;++i) {
             coordinates->addWidget(new QLabel(QString::fromLatin1(names[i]),this));
             coords_[i]=new QLineEdit(this);
@@ -349,6 +373,10 @@ public:
         layout->addLayout(panels,1);
         layout->addWidget(new QLabel(tr("Red: only A | Blue: only B | Orange: unequal nonzero | Gray: equal"),this));
         status_=new QLabel(this);layout->addWidget(status_);
+        pitchStatus_=new QLabel(this);layout->addWidget(pitchStatus_);
+        for(int i=0;i<4;++i)
+            connect(coords_[i],&QLineEdit::textChanged,this,[this](){updatePitch();});
+        updatePitch();
         connect(run,&QPushButton::clicked,this,[this](){compare();});
         connect(refresh,&QPushButton::clicked,this,[this](){compare(true);});
         connect(full,&QPushButton::clicked,this,[this](){fit(false);});
