@@ -6,6 +6,9 @@
 #define NPZ_VIEWER_H
 
 #include <QCheckBox>
+#include <QToolTip>
+#include <QGraphicsRectItem>
+#include <cmath>
 #include <QFileDialog>
 #include <QFile>
 #include <QLineEdit>
@@ -77,6 +80,17 @@ private:
         QObject::connect(browse, &QPushButton::clicked, this, [this]() { chooseFile(); });
         QObject::connect(load, &QPushButton::clicked, this, [this]() { loadFile(path_->text()); });
         QObject::connect(path_, &QLineEdit::returnPressed, this, [this]() { loadFile(path_->text()); });
+        QHBoxLayout* coordinates = new QHBoxLayout();
+        const char* names[]={"Center X (um)","Center Y (um)","Size (um)","NumPixel"};
+        for(int i=0;i<4;++i) {
+            coordinates->addWidget(new QLabel(QString::fromLatin1(names[i]),this));
+            coords_[i]=new QLineEdit(this);
+            coords_[i]->setMaximumWidth(120);
+            coords_[i]->setPlaceholderText(i<2?"0.0":"Required");
+            if(i<2) coords_[i]->setText("0");
+            coordinates->addWidget(coords_[i]);
+        }
+        layout->addLayout(coordinates);
         QHBoxLayout* controls = new QHBoxLayout();
         controls->addWidget(new QLabel(QStringLiteral("Channel:"), this));
         controls->addWidget(channels_, 1);
@@ -86,6 +100,11 @@ private:
         layout->addLayout(controls);
         layout->addWidget(view_, 1);
         layout->addWidget(status_);
+        pitchStatus_=new QLabel(this);
+        layout->addWidget(pitchStatus_);
+        for(int i=0;i<4;++i)
+            QObject::connect(coords_[i],&QLineEdit::textChanged,this,[this](){updatePitch();});
+        updatePitch();
 
         view_->setDragMode(QGraphicsView::ScrollHandDrag);
         view_->setRenderHint(QPainter::SmoothPixmapTransform, false);
@@ -111,6 +130,38 @@ private:
     }
 
 private:
+    double pixelPitch() const {
+        bool okSize=false, okNum=false;
+        const double size=coords_[2]->text().toDouble(&okSize);
+        const int num=coords_[3]->text().toInt(&okNum);
+        return okSize && okNum && std::isfinite(size) && size>0 && num>0
+            ? size/double(num) : 0.0;
+    }
+    void updatePitch() {
+        const double pitch=pixelPitch();
+        QString msg=pitch>0 ? tr("um_per_pixel: %1 | %2 nm/pixel")
+            .arg(pitch,0,'f',9).arg(pitch*1000,0,'f',6)
+            : tr("um_per_pixel: - (enter Size and NumPixel)");
+        if(mask_) {
+            msg+=tr(" | Image: %1 x %2").arg(qulonglong(mask_->width)).arg(qulonglong(mask_->height));
+            const int n=coords_[3]->text().toInt();
+            if(n>0 && (size_t(n)!=mask_->width || size_t(n)!=mask_->height))
+                msg+=tr(" | Warning: NumPixel differs from image dimensions");
+        }
+        pitchStatus_->setText(msg);
+    }
+    QString coordinateText(size_t x,size_t y) const {
+        bool ox=false,oy=false;
+        const double sx=coords_[0]->text().toDouble(&ox);
+        const double sy=coords_[1]->text().toDouble(&oy);
+        const double size=coords_[2]->text().toDouble();
+        const double pitch=pixelPitch();
+        if(!ox || !oy || !std::isfinite(sx) || !std::isfinite(sy) || pitch<=0 || !mask_)
+            return QString();
+        return tr(" | um: (%1, %2)")
+            .arg(sx-size/2.0+double(x)*pitch,0,'f',9)
+            .arg(sy-size/2.0+double(mask_->height-1-y)*pitch,0,'f',9);
+    }
     void chooseFile() {
         const QString file = QFileDialog::getOpenFileName(
             this, QStringLiteral("Open NPZ"), path_->text(),
@@ -142,6 +193,7 @@ private:
                 channels_->addItem(QStringLiteral("Channel %1").arg(static_cast<qulonglong>(i)));
         }
         displayChannel(channels_->currentIndex());
+        updatePitch();
     }
 
 protected:
@@ -161,7 +213,7 @@ protected:
                         * mask_->width + x;
                     if (offset < mask_->pixels.size()) {
                         const int value = mask_->pixels[offset];
-                        status_->setText(
+                        const QString msg =
                             QStringLiteral("Channel %1 | X: %2 Y: %3 | Value: %4 | %5")
                             .arg(channel)
                             .arg(static_cast<qulonglong>(x))
@@ -169,11 +221,16 @@ protected:
                             .arg(value)
                             .arg(value == 0 ? QStringLiteral("Background") :
                                  value == 255 ? QStringLiteral("Filled") :
-                                                QStringLiteral("AA candidate")));
+                                                QStringLiteral("AA candidate")) + coordinateText(x,y);
+                        status_->setText(msg);
+                        QToolTip::showText(mouse->globalPos(),msg,view_->viewport());
                     }
                 } else {
+                    QToolTip::hideText();
                     status_->setText(QStringLiteral("Move cursor over image to inspect pixels"));
                 }
+            } else if (event->type() == QEvent::Leave) {
+                QToolTip::hideText();
             } else if (event->type() == QEvent::Wheel) {
                 QWheelEvent* wheel = static_cast<QWheelEvent*>(event);
                 const int delta = wheel->angleDelta().y();
@@ -237,6 +294,8 @@ private:
             return;
         }
         scene_->addPixmap(pixmap);
+        QPen borderPen(QColor(0,160,100)); borderPen.setCosmetic(true); borderPen.setWidth(1);
+        scene_->addRect(QRectF(0,0,qreal(w),qreal(h)),borderPen,Qt::NoBrush);
         scene_->setSceneRect(QRectF(0, 0, static_cast<qreal>(w),
                                     static_cast<qreal>(h)));
         if (fit) {
@@ -256,6 +315,8 @@ private:
     QComboBox* channels_;
     QCheckBox* aaOnly_;
     QLabel* status_;
+    QLabel* pitchStatus_;
+    QLineEdit* coords_[4];
 };
 
 // Call from the existing Parse button after loadNpzMask() succeeds:
