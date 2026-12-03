@@ -7,11 +7,16 @@
 #include <QPolygonF>
 #include <algorithm>
 #include <functional>
+#include <cmath>
+#include <QElapsedTimer>
 
 namespace {
 const int N = 16, D = 40;
 struct Result {
-    QImage off, aa, binary, exact;
+    QImage off, aa, binary, exact, fast, fastMask;
+    double fastArea=0, fastError=0, fastPixelError=0, fast8Area=0;
+    qint64 refNs=0, fastNs=0;
+    int fastGrayError=0, fastDiff=0, quantizedLost=0;
     int missingOff=0, missingAA=0, missingBinary=0;
     int extraAA=0, quantizedZero=0, lostAboveQuant=0, occupied=0;
     double binaryArea=0, exact8Area=0;
@@ -50,7 +55,71 @@ double pixelArea(QPolygonF p,int x,int y) {
     }
     return qAbs(a)*0.5;
 }
-Result render(int w,int h,int dx,int dy,int shape,bool reverse) {
+// Integrate the area to the right of each directed edge.
+// For simple polygons, signed edge contributions reconstruct the filled area.
+// Input polygons must have disjoint interiors; holes are not supported here.
+QVector<double> fastCoverage(const QVector<QPolygonF>& polys) {
+    QVector<double> diff(N*(N+1),0.0);
+    auto add=[&](int y,int x,double a) {
+        diff[y*(N+1)+x]+=a;
+        diff[y*(N+1)+x+1]-=a;
+    };
+    for(const QPolygonF& p:polys) {
+        double orient=0;
+        for(int i=0;i<p.size();++i) {
+            QPointF a=p[i]-p[0],b=p[(i+1)%p.size()]-p[0];
+            orient+=a.x()*b.y()-a.y()*b.x();
+        }
+        if(orient==0) continue;
+        for(int i=0;i<p.size();++i) {
+            QPointF a=p[i],b=p[(i+1)%p.size()];
+            if(a.y()==b.y()) continue;
+            double sign=(a.y()>b.y()?1.0:-1.0)*(orient>0?1.0:-1.0);
+            if(a.y()>b.y()) std::swap(a,b);
+            int y0=qMax(0,int(std::floor(a.y()/D)));
+            int y1=qMin(N,int(std::ceil(b.y()/D)));
+            for(int y=y0;y<y1;++y) {
+                double lo=qMax(a.y(),double(y*D)),hi=qMin(b.y(),double((y+1)*D));
+                if(hi<=lo) continue;
+                double u=a.x()+(b.x()-a.x())*(lo-a.y())/(b.y()-a.y());
+                double v=a.x()+(b.x()-a.x())*(hi-a.y())/(b.y()-a.y());
+                if(u>v) std::swap(u,v);
+                int first=qBound(0,int(std::floor(u/D)),N);
+                int full=qBound(0,int(std::ceil(v/D)),N);
+                // Full-width contribution to all cells right of the edge.
+                if(full<N) diff[y*(N+1)+full]+=sign*(hi-lo)*D;
+                for(int x=first;x<full;++x) {
+                    double L=x*D,R=(x+1)*D;
+                    double area=0;
+                    if(v==u) area=(hi-lo)*qBound(0.0,R-u,double(D));
+                    else {
+                        // Integral of clamp(R-X,0,D) over X in [u,v].
+                        double l=qMin(v,L);
+                        if(l>u) area+=(l-u)*D;
+                        double m=qMax(u,L),n=qMin(v,R);
+                        if(n>m) area+=(n-m)*(R-(m+n)*0.5);
+                        area*= (hi-lo)/(v-u);
+                    }
+                    add(y,x,sign*area);
+                }
+            }
+        }
+    }
+    QVector<double> out(N*N,0.0);
+    for(int y=0;y<N;++y) {
+        double a=0;
+        for(int x=0;x<N;++x) {
+            a+=diff[y*(N+1)+x];
+            out[y*N+x]=a;
+        }
+    }
+    return out;
+}
+int grayArea(double a) {
+    // Stabilize exact half-integer ties against floating point noise.
+    return qBound(0,int(std::floor(255.0*a/(D*D)+0.5+1e-10)),255);
+}
+Result render(int w,int h,int dx,int dy,int shape,bool reverse,int threshold) {
     const int x0=80+dx,y0=80+dy;
     Result r;
     QVector<QPolygonF> polys;
@@ -70,12 +139,29 @@ Result render(int w,int h,int dx,int dy,int shape,bool reverse) {
     } else if(shape==2) {
         // Disjoint strips, each 10 DBU wide, separated by 10 DBU.
         polys << rectPoly(x0,y0,10,80) << rectPoly(x0+20,y0,10,80);
-    } else {
+    } else if(shape==3) {
         // Touching halves: union is one 40 x 80 DBU rectangle.
         polys << rectPoly(x0,y0,20,80) << rectPoly(x0+20,y0,20,80);
     }
+    else if(shape==4) polys << rectPoly(x0,y0,5,5);
+    else if(shape==5) polys << rectPoly(x0,y0,1,1);
+    else if(shape==6) {
+        QPolygonF p;
+        p << QPointF(x0,y0) << QPointF(x0+100,y0)
+          << QPointF(x0+100,y0+100) << QPointF(x0+70,y0+100)
+          << QPointF(x0+70,y0+20) << QPointF(x0+30,y0+20)
+          << QPointF(x0+30,y0+100) << QPointF(x0,y0+100);
+        polys << p;
+    } else if(shape==7) {
+        QPolygonF p;
+        p << QPointF(x0,y0) << QPointF(x0+93,y0+17)
+          << QPointF(x0+12,y0+71);
+        polys << p;
+    } else if(shape==8) polys << rectPoly(x0,y0,400,400);
+    else if(shape==9) polys << rectPoly(300+dx,300+dy,80,80);
+    else polys << rectPoly(x0,y0,40,80);
     if(reverse) std::reverse(polys.begin(),polys.end());
-    QImage *images[]={&r.off,&r.aa,&r.binary,&r.exact};
+    QImage *images[]={&r.off,&r.aa,&r.binary,&r.exact,&r.fast,&r.fastMask};
     for(auto im:images) {
         *im=QImage(N,N,QImage::Format_RGB32);
         im->fill(Qt::black);
@@ -89,11 +175,30 @@ Result render(int w,int h,int dx,int dy,int shape,bool reverse) {
         p.scale(1.0/D,1.0/D);
         for(const QPolygonF& poly:polys) p.drawPolygon(poly);
     }
+    QElapsedTimer timer;
+    QVector<double> ref(N*N,0.0);
+    timer.start();
+    for(int y=0;y<N;++y) for(int x=0;x<N;++x)
+        for(const QPolygonF& poly:polys) ref[y*N+x]+=pixelArea(poly,x,y);
+    r.refNs=timer.nsecsElapsed();
+    timer.restart();
+    QVector<double> fast=fastCoverage(polys);
+    r.fastNs=timer.nsecsElapsed();
     for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
-        double a=0;
-        for(const QPolygonF& poly:polys) a+=pixelArea(poly,x,y);
-        a=qBound(0.0,a,double(D*D));
-        int e=qRound(255.0*a/(D*D));
+        double a=ref[y*N+x];
+        double f=fast[y*N+x];
+        if(qAbs(a)<1e-9) a=0;
+        if(qAbs(f)<1e-9) f=0;
+        int e=grayArea(a),g=grayArea(f);
+        r.fastArea+=f/(D*D);
+        r.fast8Area+=g/255.0;
+        r.fastPixelError+=qAbs(f-a)/(D*D);
+        r.fastGrayError=qMax(r.fastGrayError,qAbs(g-e));
+        r.fastDiff+=(g!=e);
+        r.quantizedLost+=(a>0 && e==0);
+        r.fast.setPixel(x,y,qRgb(g,g,g));
+        int m=g>=threshold?255:0;
+        r.fastMask.setPixel(x,y,qRgb(m,m,m));
         int v=qRed(r.aa.pixel(x,y));
         int b=v>0?255:0;
         r.pixelAbs+=qAbs(v-e)/255.0;
@@ -115,6 +220,7 @@ Result render(int w,int h,int dx,int dy,int shape,bool reverse) {
             r.missingBinary+=b==0;
         } else r.extraAA+=v>0;
     }
+    r.fastError=qAbs(r.fastArea-r.area);
     return r;
 }
 bool lost(const QImage &im) {
@@ -146,7 +252,7 @@ class PixelView : public QWidget {
     QImage im;
 public:
     PixelView(QWidget *p=nullptr):QWidget(p) {
-        setMinimumSize(180,180);
+        setMinimumSize(140,140);
         setMouseTracking(true);
     }
     void setImage(const QImage &v) {im=v;update();}
@@ -190,6 +296,16 @@ void showSubpixelTest(QWidget *parent) {
     shape->addItem("45 degree triangle (80 DBU legs)");
     shape->addItem("Two disjoint strips (10 DBU gap)");
     shape->addItem("Two touching halves (20 DBU each)");
+    shape->addItem("Tiny square 5 x 5 DBU");
+    shape->addItem("Tiny square 1 x 1 DBU");
+    shape->addItem("Concave U polygon");
+    shape->addItem("Arbitrary triangle");
+    shape->addItem("Large rectangle 400 x 400 DBU");
+    shape->addItem("Crosses internal tile seam x/y=320 DBU");
+    shape->addItem("Single rectangle 40 x 80 DBU");
+    QSpinBox *threshold=new QSpinBox;
+    threshold->setRange(1,255);threshold->setValue(128);
+    form->addRow("Coverage mask threshold",threshold);
     QCheckBox *reverse=new QCheckBox("Reverse polygon draw order");
     form->addRow("Shape",shape);
     form->addRow(reverse);
@@ -197,9 +313,9 @@ void showSubpixelTest(QWidget *parent) {
     form->addRow("X phase (DBU)",dx);form->addRow("Y phase (DBU)",dy);
     QHBoxLayout *panels=new QHBoxLayout;
     layout->addLayout(panels);
-    PixelView *views[4];
-    const char *names[]={"AA OFF (NoPen)","Coverage (AA + Plus)","Coverage > 0","Exact coverage"};
-    for(int i=0;i<4;++i) {
+    PixelView *views[6];
+    const char *names[]={"AA OFF (NoPen)","Coverage (AA + Plus)","AA > 0","Reference coverage","Fast coverage","Fast threshold mask"};
+    for(int i=0;i<6;++i) {
         QVBoxLayout *col=new QVBoxLayout;
         panels->addLayout(col);
         col->addWidget(new QLabel(names[i]));
@@ -226,21 +342,24 @@ void showSubpixelTest(QWidget *parent) {
     bottom->addWidget(log,1);
     QPlainTextEdit *detail=new QPlainTextEdit;
     detail->setReadOnly(true);
-    detail->setMaximumHeight(110);
+    detail->setMaximumHeight(170);
     layout->addWidget(detail);
     QVector<double> errors(D*D);
     int sweepW=0,sweepH=0,sweepShape=0;
     bool sweepReverse=false;
     auto single=[&]() {
-        Result r=render(w->value(),h->value(),dx->value(),dy->value(),shape->currentIndex(),reverse->isChecked());
+        Result r=render(w->value(),h->value(),dx->value(),dy->value(),shape->currentIndex(),reverse->isChecked(),threshold->value());
         views[0]->setImage(r.off);views[1]->setImage(r.aa);
         views[2]->setImage(r.binary);views[3]->setImage(r.exact);
+        views[4]->setImage(r.fast);views[5]->setImage(r.fastMask);
         status->setText(QString("Missing occupied pixels OFF/ON/Binary: %1/%2/%3 | Area exact/AA: %4/%5 px^2")
           .arg(r.missingOff).arg(r.missingAA).arg(r.missingBinary).arg(r.area).arg(r.measured));
         detail->setPlainText(QString("Phase (%1,%2) DBU | exact=%3 | exact rounded 8bit=%4 | AA=%5 | binary=%6 px^2\nSigned Coverage error=%7 px^2 (%8%) | missing: expected gray=0: %9, expected gray>0: %10\n")
             .arg(dx->value()).arg(dy->value()).arg(r.area,0,'f',8).arg(r.exact8Area,0,'f',8).arg(r.measured,0,'f',8).arg(r.binaryArea,0,'f',8)
             .arg(r.measured-r.area,0,'f',8).arg(100*(r.measured-r.area)/r.area,0,'f',4)
-            .arg(r.quantizedZero).arg(r.lostAboveQuant)+QString("Pixel L1 error vs exact8: %1 px^2 | Max gray error: %2\n").arg(r.pixelAbs,0,'f',8).arg(r.maxGrayError)+r.missingDetails);
+            .arg(r.quantizedZero).arg(r.lostAboveQuant)+QString("Pixel L1 error vs exact8: %1 px^2 | Max gray error: %2\n").arg(r.pixelAbs,0,'f',8).arg(r.maxGrayError)+QString("Fast raw area=%1 | Fast rounded area=%2 | Raw area error=%3 | Raw pixel L1=%4 px^2 | Gray diff=%5 | Max gray=%6 | Quantized zero=%7 | Ref/Fast us=%8/%9\n")
+            .arg(r.fastArea,0,'f',12).arg(r.fast8Area,0,'f',8).arg(r.fastError,0,'g',12).arg(r.fastPixelError,0,'g',12)
+            .arg(r.fastDiff).arg(r.fastGrayError).arg(r.quantizedLost).arg(r.refNs/1000.0).arg(r.fastNs/1000.0)+r.missingDetails);
     };
     map->selected=[&](int x,int y) {
         w->setValue(sweepW);h->setValue(sweepH);
@@ -256,9 +375,18 @@ void showSubpixelTest(QWidget *parent) {
         sweepW=w->value();sweepH=h->value();
         sweepShape=shape->currentIndex();sweepReverse=reverse->isChecked();
         double maxPixelAbs=0; int maxGray=0;
+        double fastMax=0,fastL1=0,fastMin=1e100,fastMaxArea=0;
+        qint64 refNs=0,fastNs=0,fastDiff=0,quantLost=0;
+        int fastGray=0,fastLost=0,fx=0,fy=0;
         log->clear();
         for(int y=0;y<D;++y) for(int x=0;x<D;++x) {
-            Result r=render(w->value(),h->value(),x,y,sweepShape,sweepReverse);
+            Result r=render(w->value(),h->value(),x,y,sweepShape,sweepReverse,threshold->value());
+            fastMax=qMax(fastMax,r.fastError);
+            if(r.fastPixelError>fastL1){fastL1=r.fastPixelError;fx=x;fy=y;}
+            fastMin=qMin(fastMin,r.fastArea);fastMaxArea=qMax(fastMaxArea,r.fastArea);
+            refNs+=r.refNs;fastNs+=r.fastNs;fastDiff+=r.fastDiff;
+            quantLost+=r.quantizedLost;fastGray=qMax(fastGray,r.fastGrayError);
+            fastLost+=lost(r.fast);
             lo+=lost(r.off);la+=lost(r.aa);lb+=lost(r.binary);
             po+=r.missingOff;pa+=r.missingAA;pb+=r.missingBinary;
             extra+=r.extraAA;
@@ -280,6 +408,10 @@ void showSubpixelTest(QWidget *parent) {
             .arg(minAA,0,'f',8).arg(maxAA,0,'f',8).arg(sumAbs/(D*D),0,'f',8));
         log->appendPlainText(QString("Case: %1 | Reverse: %2\nMax pixel L1 error vs exact8: %3 px^2\nMax individual gray error: %4")
             .arg(shape->currentText()).arg(sweepReverse).arg(maxPixelAbs,0,'f',8).arg(maxGray));
+        log->appendPlainText(QString("\nFAST COVERAGE vs REFERENCE (1600 phases)\nRaw min/max area: %1 / %2 px^2\nMax raw total area error: %3 px^2\nMax raw pixel L1 error: %4 px^2 (phase %5/%6)\nGray diff pixel instances: %7\nMax gray error: %8\nReference occupied but quantized zero: %9\nFast whole shape lost after quantization: %10\nReference total ms: %11\nFast total ms: %12\nReference/Fast ratio: %13")
+            .arg(fastMin,0,'f',12).arg(fastMaxArea,0,'f',12).arg(fastMax,0,'g',12).arg(fastL1,0,'g',12)
+            .arg(fx).arg(fy).arg(fastDiff).arg(fastGray).arg(quantLost).arg(fastLost)
+            .arg(refNs/1e6,0,'f',3).arg(fastNs/1e6,0,'f',3).arg(fastNs?double(refNs)/fastNs:0,0,'f',2));
         QImage heat(D,D,QImage::Format_RGB32);
         for(int y=0;y<D;++y)for(int x=0;x<D;++x) {
             int red=maxAreaError>0?qRound(255*errors[y*D+x]/maxAreaError):0;
@@ -289,6 +421,6 @@ void showSubpixelTest(QWidget *parent) {
         dx->setValue(wx);dy->setValue(wy);single();
     });
     single();
-    dlg.resize(1000,850);
+    dlg.resize(1200,900);
     dlg.exec();
 }
