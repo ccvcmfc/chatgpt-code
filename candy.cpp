@@ -9,6 +9,9 @@
 #include <functional>
 #include <cmath>
 #include <QElapsedTimer>
+#include <random>
+#include <thread>
+#include <vector>
 
 namespace {
 const int N = 16, D = 40;
@@ -58,36 +61,36 @@ double pixelArea(QPolygonF p,int x,int y) {
 // Integrate the area to the right of each directed edge.
 // For simple polygons, signed edge contributions reconstruct the filled area.
 // Input polygons must have disjoint interiors; holes are not supported here.
-QVector<double> fastCoverage(const QVector<QPolygonF>& polys) {
-    QVector<double> diff(N*(N+1),0.0);
+void accumulateCoverage(QVector<double>& diff,int width,int height,const QPolygonF& p) {
+    if(p.size()<3) return;
     auto add=[&](int y,int x,double a) {
-        diff[y*(N+1)+x]+=a;
-        diff[y*(N+1)+x+1]-=a;
+        diff[y*(width+1)+x]+=a;
+        diff[y*(width+1)+x+1]-=a;
     };
-    for(const QPolygonF& p:polys) {
+    {
         double orient=0;
         for(int i=0;i<p.size();++i) {
             QPointF a=p[i]-p[0],b=p[(i+1)%p.size()]-p[0];
             orient+=a.x()*b.y()-a.y()*b.x();
         }
-        if(orient==0) continue;
+        if(orient==0) return;
         for(int i=0;i<p.size();++i) {
             QPointF a=p[i],b=p[(i+1)%p.size()];
             if(a.y()==b.y()) continue;
             double sign=(a.y()>b.y()?1.0:-1.0)*(orient>0?1.0:-1.0);
             if(a.y()>b.y()) std::swap(a,b);
             int y0=qMax(0,int(std::floor(a.y()/D)));
-            int y1=qMin(N,int(std::ceil(b.y()/D)));
+            int y1=qMin(height,int(std::ceil(b.y()/D)));
             for(int y=y0;y<y1;++y) {
                 double lo=qMax(a.y(),double(y*D)),hi=qMin(b.y(),double((y+1)*D));
                 if(hi<=lo) continue;
                 double u=a.x()+(b.x()-a.x())*(lo-a.y())/(b.y()-a.y());
                 double v=a.x()+(b.x()-a.x())*(hi-a.y())/(b.y()-a.y());
                 if(u>v) std::swap(u,v);
-                int first=qBound(0,int(std::floor(u/D)),N);
-                int full=qBound(0,int(std::ceil(v/D)),N);
+                int first=qBound(0,int(std::floor(u/D)),width);
+                int full=qBound(0,int(std::ceil(v/D)),width);
                 // Full-width contribution to all cells right of the edge.
-                if(full<N) diff[y*(N+1)+full]+=sign*(hi-lo)*D;
+                if(full<width) diff[y*(width+1)+full]+=sign*(hi-lo)*D;
                 for(int x=first;x<full;++x) {
                     double L=x*D,R=(x+1)*D;
                     double area=0;
@@ -105,7 +108,10 @@ QVector<double> fastCoverage(const QVector<QPolygonF>& polys) {
             }
         }
     }
-    QVector<double> out(N*N,0.0);
+}
+QVector<double> fastCoverage(const QVector<QPolygonF>& polys) {
+    QVector<double> diff(N*(N+1),0.0),out(N*N,0.0);
+    for(const QPolygonF& p:polys) accumulateCoverage(diff,N,N,p);
     for(int y=0;y<N;++y) {
         double a=0;
         for(int x=0;x<N;++x) {
@@ -229,6 +235,171 @@ bool lost(const QImage &im) {
             if(qRed(im.pixel(x,y))>0) return false;
     return true;
 }
+// Synthetic non-overlapping polygons. Each occupies a separate grid slot.
+QPolygonF benchmarkPolygon(int i,int side,int count,int kind,int size) {
+    int cols=int(std::ceil(std::sqrt(double(count))));
+    int rows=(count+cols-1)/cols;
+    int sx=side*D/cols,sy=side*D/rows;
+    int slot=qMin(sx,sy);
+    unsigned hash=unsigned(i)*2654435761u;
+    int k=size==3?int(hash%3):size;
+    int span=k==0?5:(k==1?80:400);
+    span=qMax(4,qMin(span,slot-2));
+    int slack=qMax(1,slot-span);
+    int x=(i%cols)*sx+int(hash%unsigned(slack));
+    int y=(i/cols)*sy+int((hash>>12)%unsigned(slack));
+    int t=kind==3?int((hash>>8)%3):kind;
+    QPolygonF p;
+    p<<QPointF(x,y);
+    if(t==0) p<<QPointF(x+span,y)<<QPointF(x+span,y+span)<<QPointF(x,y+span);
+    else if(t==1) p<<QPointF(x+span,y)<<QPointF(x+span,y+span/2)
+                   <<QPointF(x+span/2,y+span/2)<<QPointF(x+span/2,y+span)<<QPointF(x,y+span);
+    else p<<QPointF(x+span,y+span/4)<<QPointF(x+span/4,y+span);
+    return p;
+}
+double polygonArea(const QPolygonF& p) {
+    double a=0;
+    for(int i=0;i<p.size();++i) {
+        QPointF u=p[i]-p[0],v=p[(i+1)%p.size()]-p[0];
+        a+=u.x()*v.y()-v.x()*u.y();
+    }
+    return qAbs(a)*0.5;
+}
+struct BenchResult {
+    double init=0,acc=0,prefix=0,convert=0,total=0,aa=0,raw=0,expected=0,gray=0;
+    qint64 invalid=0;
+};
+BenchResult benchmarkOnce(const QVector<QPolygonF>& polys,int side,int threads,bool compareAA) {
+    BenchResult r;
+    QElapsedTimer timer,total;
+    total.start();timer.start();
+    // Independent row bands: no shared writes. Polygons are dispatched by bbox.
+    std::vector<QVector<int>> jobs(threads);
+    std::vector<QVector<double>> buffers(threads);
+    for(int t=0;t<threads;++t) {
+        int h=(t+1)*side/threads-t*side/threads;
+        buffers[t].resize(h*(side+1));
+        buffers[t].fill(0.0);
+    }
+    for(int i=0;i<polys.size();++i) {
+        QRectF b=polys[i].boundingRect();
+        for(int t=0;t<threads;++t)
+            if(b.bottom()>t*side/threads*D && b.top()<(t+1)*side/threads*D)
+                jobs[t].append(i);
+    }
+    QVector<double> area(side*side,0.0);
+    QByteArray gray(side*side,0);
+    r.init=timer.nsecsElapsed()/1e6;timer.restart();
+    const QPolygonF* input=polys.constData();
+    auto accumulate=[&](int t) {
+        int y0=t*side/threads,h=(t+1)*side/threads-y0;
+        for(int i:jobs[t]) {
+            if(y0==0) accumulateCoverage(buffers[t],side,h,input[i]);
+            else {
+                QPolygonF p=input[i].translated(0,-y0*D);
+                accumulateCoverage(buffers[t],side,h,p);
+            }
+        }
+    };
+    auto parallel=[&](const std::function<void(int)>& fn) {
+        std::vector<std::thread> workers;
+        for(int t=1;t<threads;++t) workers.emplace_back(fn,t);
+        fn(0);
+        for(auto& w:workers) w.join();
+    };
+    parallel(accumulate);
+    r.acc=timer.nsecsElapsed()/1e6;timer.restart();
+    double* dest=area.data();
+    parallel([&](int t) {
+        int y0=t*side/threads,h=(t+1)*side/threads-y0;
+        const double* src=buffers[t].constData();
+        for(int y=0;y<h;++y) {
+            double a=0;
+            for(int x=0;x<side;++x) {
+                a+=src[y*(side+1)+x];
+                dest[(y+y0)*side+x]=a;
+            }
+        }
+    });
+    r.prefix=timer.nsecsElapsed()/1e6;timer.restart();
+    char* bytes=gray.data();
+    parallel([&](int t) {
+        int lo=t*side/threads*side,hi=(t+1)*side/threads*side;
+        for(int i=lo;i<hi;++i) bytes[i]=char(grayArea(dest[i]));
+    });
+    r.convert=timer.nsecsElapsed()/1e6;r.total=total.nsecsElapsed()/1e6;
+    for(int i=0;i<area.size();++i) {
+        r.raw+=dest[i]/(D*D);
+        r.gray+=static_cast<unsigned char>(bytes[i])/255.0;
+        r.invalid+=(dest[i]<-1e-7 || dest[i]>D*D+1e-7);
+    }
+    for(const auto& p:polys) r.expected+=polygonArea(p)/(D*D);
+    if(compareAA) {
+        timer.restart();
+        QImage im(side,side,QImage::Format_RGB32);
+        im.fill(Qt::black);
+        QPainter p(&im);
+        p.setRenderHint(QPainter::Antialiasing,true);
+        p.setCompositionMode(QPainter::CompositionMode_Plus);
+        p.setPen(Qt::NoPen);p.setBrush(Qt::white);p.scale(1.0/D,1.0/D);
+        for(const auto& poly:polys) p.drawPolygon(poly);
+        p.end();
+        r.aa=timer.nsecsElapsed()/1e6;
+    }
+    return r;
+}
+void showBenchmark(QWidget* parent) {
+    QDialog dlg(parent);dlg.setWindowTitle("Coverage Performance Benchmark");
+    QVBoxLayout* layout=new QVBoxLayout(&dlg);
+    QFormLayout* form=new QFormLayout;layout->addLayout(form);
+    QComboBox *side=new QComboBox,*count=new QComboBox,*kind=new QComboBox,*size=new QComboBox,*threads=new QComboBox;
+    side->addItems(QStringList()<<"1000"<<"3000"<<"3500");side->setCurrentIndex(1);
+    count->addItems(QStringList()<<"1000"<<"10000"<<"100000"<<"1000000");count->setCurrentIndex(1);
+    kind->addItems(QStringList()<<"Rectangle"<<"Manhattan L"<<"Triangle"<<"Mixed");kind->setCurrentIndex(3);
+    size->addItems(QStringList()<<"Tiny (5 DBU)"<<"Small (80 DBU)"<<"Large (400 DBU)"<<"Mixed");size->setCurrentIndex(3);
+    threads->addItems(QStringList()<<"1"<<"2"<<"4");
+    QSpinBox* repeat=new QSpinBox;repeat->setRange(1,10);repeat->setValue(5);
+    QCheckBox* aa=new QCheckBox("Compare single-thread QPainter AA + Plus");aa->setChecked(true);
+    form->addRow("Image side",side);form->addRow("Polygon count",count);
+    form->addRow("Polygon type",kind);form->addRow("Requested size (clamped to slot)",size);
+    form->addRow("Fast threads",threads);form->addRow("Repeats",repeat);form->addRow(aa);
+    QPushButton* run=new QPushButton("Run benchmark");layout->addWidget(run);
+    QPlainTextEdit* log=new QPlainTextEdit;log->setReadOnly(true);layout->addWidget(log);
+    QObject::connect(run,&QPushButton::clicked,&dlg,[&](){
+        run->setEnabled(false);
+        int n=side->currentText().toInt(),c=count->currentText().toInt(),t=threads->currentText().toInt();
+        int k=kind->currentIndex(),z=size->currentIndex(),rep=repeat->value();
+        bool compare=aa->isChecked();
+        log->appendPlainText(QString("\nImage %1 x %1 | Polygons %2 | Threads %3 | %4 | %5").arg(n).arg(c).arg(t).arg(kind->currentText()).arg(size->currentText()));
+        log->repaint();
+        QVector<QPolygonF> polys;polys.reserve(c);
+        QElapsedTimer timer;timer.start();
+        for(int i=0;i<c;++i) polys.append(benchmarkPolygon(i,n,c,k,z));
+        log->appendPlainText(QString("Generation ms (excluded): %1").arg(timer.nsecsElapsed()/1e6));
+        QVector<BenchResult> results;
+        for(int i=0;i<rep;++i) {
+            BenchResult r=benchmarkOnce(polys,n,t,compare);results.append(r);
+            log->appendPlainText(QString("Run %1: init=%2 accumulate=%3 prefix=%4 uint8=%5 total=%6 AA=%7 ms | area error=%8 | invalid=%9")
+                .arg(i+1).arg(r.init).arg(r.acc).arg(r.prefix).arg(r.convert).arg(r.total).arg(r.aa)
+                .arg(qAbs(r.raw-r.expected),0,'g',12).arg(r.invalid));
+            log->repaint();
+        }
+        auto median=[&](double BenchResult::*member) {
+            QVector<double> v;for(const auto& r:results)v.append(r.*member);
+            std::sort(v.begin(),v.end());int m=v.size()/2;
+            return v.size()%2?v[m]:(v[m-1]+v[m])*0.5;
+        };
+        double ms=median(&BenchResult::total),ams=median(&BenchResult::aa);
+        const BenchResult& last=results.last();
+        log->appendPlainText(QString("MEDIAN ms: init=%1 accumulate=%2 prefix=%3 uint8=%4 total=%5 AA=%6\nPolygons/sec=%7 | AA/Fast=%8\nExpected area=%9 | Raw area=%10 | Gray area=%11 px^2\nCore buffers=%12 MiB (excludes polygons/jobs/Qt overhead)\n")
+            .arg(median(&BenchResult::init)).arg(median(&BenchResult::acc)).arg(median(&BenchResult::prefix))
+            .arg(median(&BenchResult::convert)).arg(ms).arg(ams).arg(ms>0?c*1000.0/ms:0)
+            .arg(compare&&ms>0?ams/ms:0).arg(last.expected,0,'f',9).arg(last.raw,0,'f',9).arg(last.gray,0,'f',9)
+            .arg((8.0*n*(n+1)+9.0*n*n)/(1024*1024)));
+        run->setEnabled(true);
+    });
+    dlg.resize(850,600);dlg.exec();
+}
 class PhaseMap : public QWidget {
     QImage im;
 public:
@@ -330,6 +501,9 @@ void showSubpixelTest(QWidget *parent) {
     QHBoxLayout *buttons=new QHBoxLayout;
     layout->addLayout(buttons);
     buttons->addWidget(run);buttons->addWidget(sweep);
+    QPushButton* bench=new QPushButton("Performance Benchmark");
+    buttons->addWidget(bench);
+    QObject::connect(bench,&QPushButton::clicked,&dlg,[&](){showBenchmark(&dlg);});
     QPlainTextEdit *log=new QPlainTextEdit;
     log->setReadOnly(true);
     QHBoxLayout *bottom=new QHBoxLayout;
