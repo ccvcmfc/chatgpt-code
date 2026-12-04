@@ -2,6 +2,8 @@
 #define NPZ_COVERAGE_H
 
 #include <QImage>
+#include <QPainter>
+#include <QTransform>
 #include <QPolygonF>
 #include <QRectF>
 #include <QVector>
@@ -11,25 +13,30 @@
 #include <limits>
 
 // Qt 5.9 / C++11. Single-thread, non-overlapping simple polygon interiors.
-// Region and input points must use the same CAD units.
-// No pen, AA, or artificial pixel offset. yUp=true for CAD Y increasing upward.
+// Input points are in painter logical coordinates. Supply an offset-free affine
+// world transform mapping directly to image pixel coordinates (including Y flip).
+// Assumes identity window/viewport and device pixel ratio 1.
 class NpzCoverage {
 public:
-    bool begin(const QRectF& region,int width,int height,bool yUp=true) {
+    bool begin(int width,int height,const QTransform& transform) {
         m_active=false;
         m_failed=false;
         if(width<=0 || height<=0 || width==std::numeric_limits<int>::max()
-           || !std::isfinite(region.x()) || !std::isfinite(region.y())
-           || !std::isfinite(region.width()) || !std::isfinite(region.height())
-           || region.width()<=0 || region.height()<=0
-           || qint64(width+1)*height>std::numeric_limits<int>::max()/int(sizeof(double)))
-            return false;
-        m_sx=width/region.width(); m_sy=height/region.height();
-        if(!std::isfinite(m_sx)||!std::isfinite(m_sy)) return false;
-        m_region=region; m_width=width; m_height=height; m_yUp=yUp;
+           || qint64(width+1)*height>std::numeric_limits<int>::max()/int(sizeof(double))
+           || !validTransform(transform)) return false;
+        m_transform=transform; m_width=width; m_height=height;
         m_diff.resize((width+1)*height);
         m_diff.fill(0.0);
         m_active=true;
+        return true;
+    }
+    bool begin(int width,int height,const QPainter* painter) {
+        if(!painter || !painter->isActive()) {m_active=false;return false;}
+        return begin(width,height,painter->worldTransform());
+    }
+    bool setTransform(const QTransform& transform) {
+        if(!m_active || !validTransform(transform)) {m_failed=true;return false;}
+        m_transform=transform;
         return true;
     }
     void drawPolygon(const QPolygonF& p) { drawPolygon(p.constData(),p.size()); }
@@ -63,23 +70,27 @@ public:
             QPointF(r.x()+r.width(),r.y()+r.height()),QPointF(r.x(),r.y()+r.height())};
         drawPolygon(p,4);
     }
-    QImage end() {
+    QImage end(QImage::Format format=QImage::Format_RGB32) {
         if(!m_active) return QImage();
         m_active=false;
         if(m_failed) return QImage();
-        QImage image(m_width,m_height,QImage::Format_Grayscale8);
+        if(format!=QImage::Format_RGB32 && format!=QImage::Format_Grayscale8) return QImage();
+        QImage image(m_width,m_height,format);
         if(image.isNull()) return image;
         const double* src=m_diff.constData();
         for(int y=0;y<m_height;++y) {
             const double* row=src+y*(m_width+1);
-            uchar* dst=image.scanLine(m_yUp?m_height-1-y:y);
+            uchar* dst=image.scanLine(y);
             double a=0;
             for(int x=0;x<m_width;++x) {
                 a+=row[x];
                 if(!std::isfinite(a)) return QImage();
-                dst[x]=a<=0?0:a>=1?255:uchar(qMin(255,int(a*255.0+0.5+1e-10)));
+                const int g=a<=0?0:a>=1?255:qMin(255,int(a*255.0+0.5+1e-10));
+                if(format==QImage::Format_RGB32) reinterpret_cast<QRgb*>(dst)[x]=qRgb(g,g,g);
+                else dst[x]=uchar(g);
             }
-            for(int x=m_width;x<image.bytesPerLine();++x) dst[x]=0;
+            if(format==QImage::Format_Grayscale8)
+                for(int x=m_width;x<image.bytesPerLine();++x) dst[x]=0;
         }
         return image;
     }
@@ -89,17 +100,20 @@ public:
         QVector<QPointF>().swap(m_points);
     }
 private:
-    bool mapPoint(const QPointF& p,QPointF& out) const {
-        const double x=(p.x()-m_region.x())*m_sx;
-        const double y=(p.y()-m_region.y())*m_sy;
-        // Reject non-finite or extreme normalized coordinates before edge arithmetic.
-        if(!std::isfinite(x)||!std::isfinite(y)||std::abs(x)>1e12||std::abs(y)>1e12) return false;
-        out=QPointF(x,y); return true;
+    static bool validTransform(const QTransform& t) {
+        return t.isAffine() && t.isInvertible() &&
+            std::isfinite(t.m11()) && std::isfinite(t.m12()) &&
+            std::isfinite(t.m21()) && std::isfinite(t.m22()) &&
+            std::isfinite(t.dx()) && std::isfinite(t.dy());
     }
-    QRectF m_region;
+    bool mapPoint(const QPointF& p,QPointF& out) const {
+        out=m_transform.map(p);
+        return std::isfinite(out.x()) && std::isfinite(out.y()) &&
+               std::abs(out.x())<=1e12 && std::abs(out.y())<=1e12;
+    }
+    QTransform m_transform;
     int m_width=0,m_height=0;
-    double m_sx=0,m_sy=0;
-    bool m_active=false,m_failed=false,m_yUp=true;
+    bool m_active=false,m_failed=false;
     QVector<double> m_diff;
     QVector<QPointF> m_points;
 
@@ -133,8 +147,8 @@ void accumulateCoverage(const QPointF* pts,int count) {
             const double partial=xx<=0?double(D):(col+1)*D-xx;
             // Difference of [partial, full, full, ...].
             const double left=sign*partial,right=sign*(D-partial);
-            double* row=base+y0*stride+col;
-            for(int y=y0;y<y1;++y,row+=stride) {
+            for(int y=y0;y<y1;++y) {
+                double* row=base+y*stride+col;
                 const double h=qMin(b.y(),double((y+1)*D))-qMax(a.y(),double(y*D));
                 row[0]+=h*left;
                 if(col+1<width) row[1]+=h*right;
