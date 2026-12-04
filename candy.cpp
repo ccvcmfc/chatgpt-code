@@ -9,9 +9,6 @@
 #include <functional>
 #include <cmath>
 #include <QElapsedTimer>
-#include <random>
-#include <thread>
-#include <vector>
 
 namespace {
 const int N = 16, D = 40;
@@ -109,7 +106,8 @@ void accumulateCoverage(QVector<double>& diff,int width,int height,const QPolygo
         }
     }
 }
-QVector<double> fastCoverage(const QVector<QPolygonF>& polys) {
+void finalizeCoverage(const QVector<double>& diff,int width,int height,uchar* output);
+QVector<double> fastCoverage(const QVector<QPolygonF>& polys, QByteArray& gray) {
     QVector<double> diff(N*(N+1),0.0),out(N*N,0.0);
     for(const QPolygonF& p:polys) accumulateCoverage(diff,N,N,p);
     for(int y=0;y<N;++y) {
@@ -119,11 +117,26 @@ QVector<double> fastCoverage(const QVector<QPolygonF>& polys) {
             out[y*N+x]=a;
         }
     }
+    gray.resize(N*N);
+    finalizeCoverage(diff,N,N,reinterpret_cast<uchar*>(gray.data()));
     return out;
 }
-int grayArea(double a) {
-    // Stabilize exact half-integer ties against floating point noise.
-    return qBound(0,int(std::floor(255.0*a/(D*D)+0.5+1e-10)),255);
+inline int grayArea(double a) {
+    if(a<=0.0) return 0;
+    if(a>=D*D) return 255;
+    return qMin(255,int(a*(255.0/(D*D))+0.5+1e-10));
+}
+void finalizeCoverage(const QVector<double>& diff,int width,int height,uchar* output) {
+    const double* src=diff.constData();
+    for(int y=0;y<height;++y) {
+        double a=0;
+        const double* row=src+y*(width+1);
+        uchar* dst=output+y*width;
+        for(int x=0;x<width;++x) {
+            a+=row[x];
+            dst[x]=uchar(grayArea(a));
+        }
+    }
 }
 Result render(int w,int h,int dx,int dy,int shape,bool reverse,int threshold) {
     const int x0=80+dx,y0=80+dy;
@@ -188,14 +201,15 @@ Result render(int w,int h,int dx,int dy,int shape,bool reverse,int threshold) {
         for(const QPolygonF& poly:polys) ref[y*N+x]+=pixelArea(poly,x,y);
     r.refNs=timer.nsecsElapsed();
     timer.restart();
-    QVector<double> fast=fastCoverage(polys);
+    QByteArray fastGray;
+    QVector<double> fast=fastCoverage(polys,fastGray);
     r.fastNs=timer.nsecsElapsed();
     for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
         double a=ref[y*N+x];
         double f=fast[y*N+x];
         if(qAbs(a)<1e-9) a=0;
         if(qAbs(f)<1e-9) f=0;
-        int e=grayArea(a),g=grayArea(f);
+        int e=qBound(0,int(std::floor(255.0*a/(D*D)+0.5+1e-10)),255),g=static_cast<uchar>(fastGray.at(y*N+x));
         r.fastArea+=f/(D*D);
         r.fast8Area+=g/255.0;
         r.fastPixelError+=qAbs(f-a)/(D*D);
@@ -269,71 +283,37 @@ struct BenchResult {
     double init=0,acc=0,prefix=0,convert=0,total=0,aa=0,raw=0,expected=0,gray=0;
     qint64 invalid=0;
 };
-BenchResult benchmarkOnce(const QVector<QPolygonF>& polys,int side,int threads,bool compareAA) {
+BenchResult benchmarkOnce(const QVector<QPolygonF>& polys,int side,bool compareAA) {
     BenchResult r;
     QElapsedTimer timer,total;
     total.start();timer.start();
-    // Independent row bands: no shared writes. Polygons are dispatched by bbox.
-    std::vector<QVector<int>> jobs(threads);
-    std::vector<QVector<double>> buffers(threads);
-    for(int t=0;t<threads;++t) {
-        int h=(t+1)*side/threads-t*side/threads;
-        buffers[t].resize(h*(side+1));
-        buffers[t].fill(0.0);
-    }
-    for(int i=0;i<polys.size();++i) {
-        QRectF b=polys[i].boundingRect();
-        for(int t=0;t<threads;++t)
-            if(b.bottom()>t*side/threads*D && b.top()<(t+1)*side/threads*D)
-                jobs[t].append(i);
-    }
-    QVector<double> area(side*side,0.0);
-    QByteArray gray(side*side,0);
+    QVector<double> diff(side*(side+1),0.0);
+    QByteArray gray;
+    gray.resize(side*side);
     r.init=timer.nsecsElapsed()/1e6;timer.restart();
-    const QPolygonF* input=polys.constData();
-    auto accumulate=[&](int t) {
-        int y0=t*side/threads,h=(t+1)*side/threads-y0;
-        for(int i:jobs[t]) {
-            if(y0==0) accumulateCoverage(buffers[t],side,h,input[i]);
-            else {
-                QPolygonF p=input[i].translated(0,-y0*D);
-                accumulateCoverage(buffers[t],side,h,p);
-            }
-        }
-    };
-    auto parallel=[&](const std::function<void(int)>& fn) {
-        std::vector<std::thread> workers;
-        for(int t=1;t<threads;++t) workers.emplace_back(fn,t);
-        fn(0);
-        for(auto& w:workers) w.join();
-    };
-    parallel(accumulate);
+    for(const QPolygonF& p:polys) accumulateCoverage(diff,side,side,p);
     r.acc=timer.nsecsElapsed()/1e6;timer.restart();
-    double* dest=area.data();
-    parallel([&](int t) {
-        int y0=t*side/threads,h=(t+1)*side/threads-y0;
-        const double* src=buffers[t].constData();
-        for(int y=0;y<h;++y) {
-            double a=0;
-            for(int x=0;x<side;++x) {
-                a+=src[y*(side+1)+x];
-                dest[(y+y0)*side+x]=a;
-            }
+    finalizeCoverage(diff,side,side,reinterpret_cast<uchar*>(gray.data()));
+    r.prefix=timer.nsecsElapsed()/1e6;
+    r.total=total.nsecsElapsed()/1e6;
+    // Independent diagnostic pass, deliberately excluded from timing.
+    // Sum in DBU^2 first to reduce accumulated division rounding error.
+    double rawDBU=0,expectedDBU=0;
+    qint64 graySum=0;
+    const double* src=diff.constData();
+    const uchar* bytes=reinterpret_cast<const uchar*>(gray.constData());
+    for(int y=0;y<side;++y) {
+        double v=0;
+        for(int x=0;x<side;++x) {
+            v+=src[y*(side+1)+x];
+            rawDBU+=v;
+            graySum+=bytes[y*side+x];
+            r.invalid+=(!std::isfinite(v) || v<-1e-7 || v>D*D+1e-7);
         }
-    });
-    r.prefix=timer.nsecsElapsed()/1e6;timer.restart();
-    char* bytes=gray.data();
-    parallel([&](int t) {
-        int lo=t*side/threads*side,hi=(t+1)*side/threads*side;
-        for(int i=lo;i<hi;++i) bytes[i]=char(grayArea(dest[i]));
-    });
-    r.convert=timer.nsecsElapsed()/1e6;r.total=total.nsecsElapsed()/1e6;
-    for(int i=0;i<area.size();++i) {
-        r.raw+=dest[i]/(D*D);
-        r.gray+=static_cast<unsigned char>(bytes[i])/255.0;
-        r.invalid+=(dest[i]<-1e-7 || dest[i]>D*D+1e-7);
     }
-    for(const auto& p:polys) r.expected+=polygonArea(p)/(D*D);
+    for(const QPolygonF& p:polys) expectedDBU+=polygonArea(p);
+    r.raw=rawDBU/(D*D);r.expected=expectedDBU/(D*D);
+    r.gray=graySum/255.0;
     if(compareAA) {
         timer.restart();
         QImage im(side,side,QImage::Format_RGB32);
@@ -352,25 +332,24 @@ void showBenchmark(QWidget* parent) {
     QDialog dlg(parent);dlg.setWindowTitle("Coverage Performance Benchmark");
     QVBoxLayout* layout=new QVBoxLayout(&dlg);
     QFormLayout* form=new QFormLayout;layout->addLayout(form);
-    QComboBox *side=new QComboBox,*count=new QComboBox,*kind=new QComboBox,*size=new QComboBox,*threads=new QComboBox;
+    QComboBox *side=new QComboBox,*count=new QComboBox,*kind=new QComboBox,*size=new QComboBox;
     side->addItems(QStringList()<<"1000"<<"3000"<<"3500");side->setCurrentIndex(1);
     count->addItems(QStringList()<<"1000"<<"10000"<<"100000"<<"1000000");count->setCurrentIndex(1);
     kind->addItems(QStringList()<<"Rectangle"<<"Manhattan L"<<"Triangle"<<"Mixed");kind->setCurrentIndex(3);
     size->addItems(QStringList()<<"Tiny (5 DBU)"<<"Small (80 DBU)"<<"Large (400 DBU)"<<"Mixed");size->setCurrentIndex(3);
-    threads->addItems(QStringList()<<"1"<<"2"<<"4");
     QSpinBox* repeat=new QSpinBox;repeat->setRange(1,10);repeat->setValue(5);
     QCheckBox* aa=new QCheckBox("Compare single-thread QPainter AA + Plus");aa->setChecked(true);
     form->addRow("Image side",side);form->addRow("Polygon count",count);
     form->addRow("Polygon type",kind);form->addRow("Requested size (clamped to slot)",size);
-    form->addRow("Fast threads",threads);form->addRow("Repeats",repeat);form->addRow(aa);
+    form->addRow("Repeats",repeat);form->addRow(aa);
     QPushButton* run=new QPushButton("Run benchmark");layout->addWidget(run);
     QPlainTextEdit* log=new QPlainTextEdit;log->setReadOnly(true);layout->addWidget(log);
     QObject::connect(run,&QPushButton::clicked,&dlg,[&](){
         run->setEnabled(false);
-        int n=side->currentText().toInt(),c=count->currentText().toInt(),t=threads->currentText().toInt();
+        int n=side->currentText().toInt(),c=count->currentText().toInt();
         int k=kind->currentIndex(),z=size->currentIndex(),rep=repeat->value();
         bool compare=aa->isChecked();
-        log->appendPlainText(QString("\nImage %1 x %1 | Polygons %2 | Threads %3 | %4 | %5").arg(n).arg(c).arg(t).arg(kind->currentText()).arg(size->currentText()));
+        log->appendPlainText(QString("\nImage %1 x %1 | Polygons %2 | Single thread | %3 | %4").arg(n).arg(c).arg(kind->currentText()).arg(size->currentText()));
         log->repaint();
         QVector<QPolygonF> polys;polys.reserve(c);
         QElapsedTimer timer;timer.start();
@@ -378,9 +357,9 @@ void showBenchmark(QWidget* parent) {
         log->appendPlainText(QString("Generation ms (excluded): %1").arg(timer.nsecsElapsed()/1e6));
         QVector<BenchResult> results;
         for(int i=0;i<rep;++i) {
-            BenchResult r=benchmarkOnce(polys,n,t,compare);results.append(r);
-            log->appendPlainText(QString("Run %1: init=%2 accumulate=%3 prefix=%4 uint8=%5 total=%6 AA=%7 ms | area error=%8 | invalid=%9")
-                .arg(i+1).arg(r.init).arg(r.acc).arg(r.prefix).arg(r.convert).arg(r.total).arg(r.aa)
+            BenchResult r=benchmarkOnce(polys,n,compare);results.append(r);
+            log->appendPlainText(QString("Run %1: init=%2 accumulate=%3 prefix+uint8=%4 total=%5 AA=%6 ms | area error=%7 | invalid=%8")
+                .arg(i+1).arg(r.init).arg(r.acc).arg(r.prefix).arg(r.total).arg(r.aa)
                 .arg(qAbs(r.raw-r.expected),0,'g',12).arg(r.invalid));
             log->repaint();
         }
@@ -391,11 +370,11 @@ void showBenchmark(QWidget* parent) {
         };
         double ms=median(&BenchResult::total),ams=median(&BenchResult::aa);
         const BenchResult& last=results.last();
-        log->appendPlainText(QString("MEDIAN ms: init=%1 accumulate=%2 prefix=%3 uint8=%4 total=%5 AA=%6\nPolygons/sec=%7 | AA/Fast=%8\nExpected area=%9 | Raw area=%10 | Gray area=%11 px^2\nCore buffers=%12 MiB (excludes polygons/jobs/Qt overhead)\n")
+        log->appendPlainText(QString("MEDIAN ms: init=%1 accumulate=%2 prefix+uint8=%3 total=%4 AA=%5\nPolygons/sec=%6 | AA/Fast=%7\nExpected area=%8 | Raw area=%9 | Gray area=%10 px^2\nCore buffers=%11 MiB (excludes polygons/Qt overhead)\n")
             .arg(median(&BenchResult::init)).arg(median(&BenchResult::acc)).arg(median(&BenchResult::prefix))
-            .arg(median(&BenchResult::convert)).arg(ms).arg(ams).arg(ms>0?c*1000.0/ms:0)
+            .arg(ms).arg(ams).arg(ms>0?c*1000.0/ms:0)
             .arg(compare&&ms>0?ams/ms:0).arg(last.expected,0,'f',9).arg(last.raw,0,'f',9).arg(last.gray,0,'f',9)
-            .arg((8.0*n*(n+1)+9.0*n*n)/(1024*1024)));
+            .arg((8.0*n*(n+1)+1.0*n*n)/(1024*1024)));
         run->setEnabled(true);
     });
     dlg.resize(850,600);dlg.exec();
