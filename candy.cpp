@@ -70,13 +70,16 @@ public:
             QPointF(r.x()+r.width(),r.y()+r.height()),QPointF(r.x(),r.y()+r.height())};
         drawPolygon(p,4);
     }
-    QImage end(QImage::Format format=QImage::Format_RGB32) {
-        if(!m_active) return QImage();
+    // Caller must end any QPainter painting on image before calling end().
+    // Writes every pixel of the existing image; no new image is allocated.
+    bool end(QImage& image) {
+        if(!m_active) return false;
         m_active=false;
-        if(m_failed) return QImage();
-        if(format!=QImage::Format_RGB32 && format!=QImage::Format_Grayscale8) return QImage();
-        QImage image(m_width,m_height,format);
-        if(image.isNull()) return image;
+        if(m_failed || image.isNull() || image.paintingActive() ||
+           image.width()!=m_width || image.height()!=m_height) return false;
+        const QImage::Format format=image.format();
+        if(format!=QImage::Format_RGB32 && format!=QImage::Format_Grayscale8)
+            return false;
         const double* src=m_diff.constData();
         for(int y=0;y<m_height;++y) {
             const double* row=src+y*(m_width+1);
@@ -84,7 +87,7 @@ public:
             double a=0;
             for(int x=0;x<m_width;++x) {
                 a+=row[x];
-                if(!std::isfinite(a)) return QImage();
+                if(!std::isfinite(a)) return false;
                 const int g=a<=0?0:a>=1?255:qMin(255,int(a*255.0+0.5+1e-10));
                 if(format==QImage::Format_RGB32) reinterpret_cast<QRgb*>(dst)[x]=qRgb(g,g,g);
                 else dst[x]=uchar(g);
@@ -92,7 +95,7 @@ public:
             if(format==QImage::Format_Grayscale8)
                 for(int x=m_width;x<image.bytesPerLine();++x) dst[x]=0;
         }
-        return image;
+        return true;
     }
     void clear() {
         m_active=false; m_failed=false;
