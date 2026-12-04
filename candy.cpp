@@ -58,50 +58,70 @@ double pixelArea(QPolygonF p,int x,int y) {
 // Integrate the area to the right of each directed edge.
 // For simple polygons, signed edge contributions reconstruct the filled area.
 // Input polygons must have disjoint interiors; holes are not supported here.
+// V2: vertical-edge fast path; general signed edge integral unchanged.
 void accumulateCoverage(QVector<double>& diff,int width,int height,const QPolygonF& p) {
-    if(p.size()<3) return;
-    auto add=[&](int y,int x,double a) {
-        diff[y*(width+1)+x]+=a;
-        diff[y*(width+1)+x+1]-=a;
-    };
-    {
-        double orient=0;
-        for(int i=0;i<p.size();++i) {
-            QPointF a=p[i]-p[0],b=p[(i+1)%p.size()]-p[0];
-            orient+=a.x()*b.y()-a.y()*b.x();
+    const int count=p.size();
+    if(count<3) return;
+    const QPointF* pts=p.constData();
+    double orient=0;
+    const QPointF origin=pts[0];
+    for(int i=0;i<count;++i) {
+        const QPointF a=pts[i]-origin,b=pts[i+1==count?0:i+1]-origin;
+        orient+=a.x()*b.y()-a.y()*b.x();
+    }
+    if(orient==0) return;
+    const double winding=orient>0?1.0:-1.0;
+    const int stride=width+1;
+    double* base=diff.data();
+    for(int i=0;i<count;++i) {
+        QPointF a=pts[i],b=pts[i+1==count?0:i+1];
+        if(a.y()==b.y()) continue;
+        const double sign=(a.y()>b.y()?1.0:-1.0)*winding;
+        if(a.y()>b.y()) std::swap(a,b);
+        const int y0=qMax(0,int(std::floor(a.y()/D)));
+        const int y1=qMin(height,int(std::ceil(b.y()/D)));
+        if(y0>=y1) continue;
+        if(a.x()==b.x()) {
+            const double xx=a.x();
+            if(xx>=double(width)*D) continue;
+            const int col=xx<=0?0:int(std::floor(xx/D));
+            const double partial=xx<=0?double(D):(col+1)*D-xx;
+            // Difference of [partial, full, full, ...].
+            const double left=sign*partial,right=sign*(D-partial);
+            double* row=base+y0*stride+col;
+            for(int y=y0;y<y1;++y,row+=stride) {
+                const double h=qMin(b.y(),double((y+1)*D))-qMax(a.y(),double(y*D));
+                row[0]+=h*left;
+                if(col+1<width) row[1]+=h*right;
+            }
+            continue;
         }
-        if(orient==0) return;
-        for(int i=0;i<p.size();++i) {
-            QPointF a=p[i],b=p[(i+1)%p.size()];
-            if(a.y()==b.y()) continue;
-            double sign=(a.y()>b.y()?1.0:-1.0)*(orient>0?1.0:-1.0);
-            if(a.y()>b.y()) std::swap(a,b);
-            int y0=qMax(0,int(std::floor(a.y()/D)));
-            int y1=qMin(height,int(std::ceil(b.y()/D)));
-            for(int y=y0;y<y1;++y) {
-                double lo=qMax(a.y(),double(y*D)),hi=qMin(b.y(),double((y+1)*D));
-                if(hi<=lo) continue;
-                double u=a.x()+(b.x()-a.x())*(lo-a.y())/(b.y()-a.y());
-                double v=a.x()+(b.x()-a.x())*(hi-a.y())/(b.y()-a.y());
-                if(u>v) std::swap(u,v);
-                int first=qBound(0,int(std::floor(u/D)),width);
-                int full=qBound(0,int(std::ceil(v/D)),width);
-                // Full-width contribution to all cells right of the edge.
-                if(full<width) diff[y*(width+1)+full]+=sign*(hi-lo)*D;
-                for(int x=first;x<full;++x) {
-                    double L=x*D,R=(x+1)*D;
-                    double area=0;
-                    if(v==u) area=(hi-lo)*qBound(0.0,R-u,double(D));
-                    else {
-                        // Integral of clamp(R-X,0,D) over X in [u,v].
-                        double l=qMin(v,L);
-                        if(l>u) area+=(l-u)*D;
-                        double m=qMax(u,L),n=qMin(v,R);
-                        if(n>m) area+=(n-m)*(R-(m+n)*0.5);
-                        area*= (hi-lo)/(v-u);
-                    }
-                    add(y,x,sign*area);
+        const double slope=(b.x()-a.x())/(b.y()-a.y());
+        for(int y=y0;y<y1;++y) {
+            const double lo=qMax(a.y(),double(y*D)),hi=qMin(b.y(),double((y+1)*D));
+            if(hi<=lo) continue;
+            double u=lo==a.y()?a.x():a.x()+slope*(lo-a.y());
+            double v=hi==b.y()?b.x():a.x()+slope*(hi-a.y());
+            if(u>v) std::swap(u,v);
+            const int first=qBound(0,int(std::floor(u/D)),width);
+            const int full=qBound(0,int(std::ceil(v/D)),width);
+            double* row=base+y*stride;
+            const double signedH=sign*(hi-lo);
+            if(full<width) row[full]+=signedH*D;
+            const double factor=v==u?0.0:signedH/(v-u);
+            for(int x=first;x<full;++x) {
+                const double L=x*D,R=(x+1)*D;
+                double area=0;
+                if(v==u) area=signedH*qBound(0.0,R-u,double(D));
+                else {
+                    const double l=qMin(v,L);
+                    if(l>u) area+=(l-u)*D;
+                    const double m=qMax(u,L),n=qMin(v,R);
+                    if(n>m) area+=(n-m)*(R-(m+n)*0.5);
+                    area*=factor;
                 }
+                row[x]+=area;
+                row[x+1]-=area;
             }
         }
     }
@@ -329,7 +349,7 @@ BenchResult benchmarkOnce(const QVector<QPolygonF>& polys,int side,bool compareA
     return r;
 }
 void showBenchmark(QWidget* parent) {
-    QDialog dlg(parent);dlg.setWindowTitle("Coverage Performance Benchmark");
+    QDialog dlg(parent);dlg.setWindowTitle("Coverage Performance Benchmark V2 - Edge Fast Path");
     QVBoxLayout* layout=new QVBoxLayout(&dlg);
     QFormLayout* form=new QFormLayout;layout->addLayout(form);
     QComboBox *side=new QComboBox,*count=new QComboBox,*kind=new QComboBox,*size=new QComboBox;
@@ -349,7 +369,7 @@ void showBenchmark(QWidget* parent) {
         int n=side->currentText().toInt(),c=count->currentText().toInt();
         int k=kind->currentIndex(),z=size->currentIndex(),rep=repeat->value();
         bool compare=aa->isChecked();
-        log->appendPlainText(QString("\nImage %1 x %1 | Polygons %2 | Single thread | %3 | %4").arg(n).arg(c).arg(kind->currentText()).arg(size->currentText()));
+        log->appendPlainText(QString("\nImage %1 x %1 | Polygons %2 | Single thread V2 | %3 | %4").arg(n).arg(c).arg(kind->currentText()).arg(size->currentText()));
         log->repaint();
         QVector<QPolygonF> polys;polys.reserve(c);
         QElapsedTimer timer;timer.start();
