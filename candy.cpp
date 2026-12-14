@@ -23,21 +23,29 @@ inline T npzClamp(T low,T value,T high) {
     return std::min(high,std::max(low,value));
 }
 
-enum class NpzMode { Normal, AA, AACompress, Coverage, CoverageFloat };
-inline bool npzIsCoverage(NpzMode m) { return m==NpzMode::Coverage || m==NpzMode::CoverageFloat; }
-inline bool npzValidMode(NpzMode m) { return m==NpzMode::Normal || m==NpzMode::AA || m==NpzMode::AACompress || npzIsCoverage(m); }
-inline bool npzValidOptions(NpzMode m,int t) { return npzValidMode(m) && t>=0 && t<=255 && (m==NpzMode::Coverage || t==255); }
+enum class NpzMode { Normal, AA, AACompress, DensityGrey, Density };
+inline bool npzIsDensity(NpzMode m) { return m==NpzMode::DensityGrey || m==NpzMode::Density; }
+inline bool npzValidMode(NpzMode m) { return m==NpzMode::Normal || m==NpzMode::AA || m==NpzMode::AACompress || npzIsDensity(m); }
+inline bool npzValidOptions(NpzMode mode,int threshold) {
+    if (!npzValidMode(mode)) {
+        return false;
+    }
+    if (mode==NpzMode::DensityGrey) {
+        return threshold>=0 && threshold<=255;
+    }
+    return true;
+}
 inline uint8_t npzThresholdValue(uint8_t g,int t) { return g>t ? 255 : g; }
 
 // Offset-free affine world transform; simple polygons with non-overlapping interiors.
-class NpzCoverage {
+class NpzDensity {
     int w_=0,h_=0; bool active_=false,failed_=false;
     QTransform transform_;
     std::vector<double> diff_;
     std::vector<QPointF> points_;
     std::vector<uint8_t> data_;
     std::vector<float> floatData_;
-    NpzMode mode_=NpzMode::Coverage;
+    NpzMode mode_=NpzMode::DensityGrey;
     bool complete_=false;
     static bool valid(const QTransform& t) {
         return t.isAffine() && t.isInvertible() && std::isfinite(t.m11()) && std::isfinite(t.m12()) && std::isfinite(t.m21()) && std::isfinite(t.m22()) && std::isfinite(t.dx()) && std::isfinite(t.dy());
@@ -126,21 +134,21 @@ public:
         failed_=false;
         complete_=false;
         if (w<=0 || h<=0 || w==std::numeric_limits<int>::max() ||
-            !npzIsCoverage(mode) || !valid(t)) {
+            !npzIsDensity(mode) || !valid(t)) {
             return false;
         }
         const uint64_t count=uint64_t(w)*h;
         const uint64_t diffCount=uint64_t(w+1)*h;
         if (diffCount>diff_.max_size() ||
-            (mode==NpzMode::Coverage && count>data_.max_size()) ||
-            (mode==NpzMode::CoverageFloat && count>floatData_.max_size())) {
+            (mode==NpzMode::DensityGrey && count>data_.max_size()) ||
+            (mode==NpzMode::Density && count>floatData_.max_size())) {
             return false;
         }
         try {
             diff_.reserve(std::size_t(diffCount));
             diff_.resize(std::size_t(diffCount));
             std::fill(diff_.begin(),diff_.end(),0.0);
-            if (mode==NpzMode::Coverage) {
+            if (mode==NpzMode::DensityGrey) {
                 std::vector<float>().swap(floatData_);
                 data_.reserve(std::size_t(count));
                 data_.resize(std::size_t(count));
@@ -185,7 +193,7 @@ public:
         if (failed_) {
             return false;
         }
-        if (mode_==NpzMode::CoverageFloat) {
+        if (mode_==NpzMode::Density) {
             complete_=finish(floatData_,[](double a) {
                 return float(npzClamp(0.0,a,1.0));
             });
@@ -251,13 +259,13 @@ class NpzWriter {
 public:
     NpzWriter()=default;~NpzWriter(){cancel();} NpzWriter(const NpzWriter&)=delete;NpzWriter& operator=(const NpzWriter&)=delete;
     void cancel(){s_.reset();}
-    int begin(const QString& path,int channels,int height,int width,NpzMode mode,int threshold=255){
+    int begin(const QString& path,int channels,int height,int width,NpzMode mode=NpzMode::AACompress,int threshold=255){
         cancel();if(path.isEmpty()||channels<=0||height<=0||width<=0||!npzValidOptions(mode,threshold)){ return -1; }
         static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559,"IEEE float32 required");
-        try {const bool f=mode==NpzMode::CoverageFloat;const QByteArray hdr=header(channels,height,width,f);
+        try {const bool f=mode==NpzMode::Density;const QByteArray hdr=header(channels,height,width,f);
             const uint64_t plane=uint64_t(height)*width;
             if(plane>(Limit-1-uint64_t(hdr.size()))/uint64_t(channels)/(f?4:1)){ return -2; }
-            s_.reset(new State(path));s_->c=channels;s_->h=height;s_->w=width;s_->mode=mode;s_->threshold=threshold;
+            s_.reset(new State(path));s_->c=channels;s_->h=height;s_->w=width;s_->mode=mode;s_->threshold=mode==NpzMode::DensityGrey?threshold:255;
             if(!s_->file.open(QIODevice::WriteOnly)){ return fail(-5); }
             const QByteArray blank(38,'\0');if(!writeAll(s_->file,blank.constData(),blank.size())){ return fail(-5); }
             if(deflateInit2(&s_->z,Z_DEFAULT_COMPRESSION,Z_DEFLATED,-MAX_WBITS,8,Z_DEFAULT_STRATEGY)!=Z_OK){ return fail(-4); }
@@ -265,7 +273,7 @@ public:
         }catch(const std::bad_alloc&){return fail(-7);}
     }
     int append(const QImage& image){
-        if(!ready()||npzIsCoverage(s_->mode)||image.isNull()||image.format()!=QImage::Format_RGB32||image.width()!=s_->w||image.height()!=s_->h||image.paintingActive()){ return fail(-1); }
+        if(!ready()||npzIsDensity(s_->mode)||image.isNull()||image.format()!=QImage::Format_RGB32||image.width()!=s_->w||image.height()!=s_->h||image.paintingActive()){ return fail(-1); }
         const bool aa=s_->mode==NpzMode::AA;
         for(int y=0;y<s_->h;++y){const QRgb* src=reinterpret_cast<const QRgb*>(image.constScanLine(y));
             for(int x=0;x<s_->w;){int n=std::min(65536,s_->w-x);
@@ -274,20 +282,20 @@ public:
                 int rc=feed(s_->row,unsigned(n));if(rc){ return fail(rc); }x+=n;}}
         ++s_->count;return 0;
     }
-    int append(const NpzCoverage& coverage) {
-        if (!ready() || !coverage.isComplete() ||
-            coverage.mode()!=s_->mode ||
-            coverage.width()!=s_->w || coverage.height()!=s_->h) {
+    int append(const NpzDensity& density) {
+        if (!ready() || !density.isComplete() ||
+            density.mode()!=s_->mode ||
+            density.width()!=s_->w || density.height()!=s_->h) {
             return fail(-1);
         }
-        if (coverage.mode()==NpzMode::CoverageFloat) {
-            return appendFloat(coverage.floatData());
+        if (density.mode()==NpzMode::Density) {
+            return appendFloat(density.floatData());
         }
-        return appendBytes(coverage.data());
+        return appendBytes(density.data());
     }
 private:
     int appendBytes(const std::vector<uint8_t>& data) {
-        if (!ready() || s_->mode!=NpzMode::Coverage ||
+        if (!ready() || s_->mode!=NpzMode::DensityGrey ||
             uint64_t(data.size())!=uint64_t(s_->w)*s_->h) {
             return fail(-1);
         }
@@ -311,14 +319,14 @@ private:
         return 0;
     }
     int appendFloat(const std::vector<float>& data) {
-        if (!ready() || s_->mode!=NpzMode::CoverageFloat ||
+        if (!ready() || s_->mode!=NpzMode::Density ||
             uint64_t(data.size())!=uint64_t(s_->w)*s_->h) {
             return fail(-1);
         }
         for (std::size_t x=0;x<data.size();) {
             const std::size_t n=std::min(std::size_t(16384),data.size()-x);
 #if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
-            // Coverage::end already validates and clamps all values.
+            // NpzDensity::end already validates and clamps all values.
             const unsigned char* src=reinterpret_cast<const unsigned char*>(data.data()+x);
 #else
             for (std::size_t i=0;i<n;++i) {
